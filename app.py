@@ -778,7 +778,11 @@ def sync_to_cloud(folder, log=lambda *a: None, ask=False):
             pass
     if not cloud:
         return 'папка автосохранения не настроена'
-    files = [os.path.join(folder, f) for f in ('Рапорт (собран).xlsx', 'Расход-реализация (собран).xlsx')]
+    files = [os.path.join(folder, f) for f in ('Рапорт (собран).xlsx', 'Расход-реализация (собран).xlsx', 'Заправки личных авто.xlsx')]
+    try:
+        files += sorted(glob.glob(os.path.join(folder, 'ЕЗ*.xlsx')))
+    except Exception:
+        pass
     import time as _t
     def _robust_copy(src, dst):
         # Яндекс.Диск может держать файл занятым во время своей синхронизации:
