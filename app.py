@@ -806,6 +806,8 @@ def sync_to_cloud(folder, log=lambda *a: None, ask=False):
         if last: raise last
         return False
     ok, fails = 0, []
+    import datetime as _dt
+    stamp = _dt.date.today().isoformat()
     try:
         os.makedirs(cloud, exist_ok=True)
         for f in files:
@@ -813,6 +815,13 @@ def sync_to_cloud(folder, log=lambda *a: None, ask=False):
                 continue
             if _robust_copy(f, os.path.join(cloud, os.path.basename(f))):
                 ok += 1
+            # версионная копия на каждый день (защита от конфликтов правки)
+            stem, ext = os.path.splitext(os.path.basename(f))
+            dated = os.path.join(cloud, f'{stem} {stamp}{ext}')
+            try:
+                shutil.copy2(f, dated)
+            except Exception:
+                pass
         # сброс очереди недоставленных
         pend = os.path.join(folder, '.cloud_pending')
         if os.path.exists(pend):
