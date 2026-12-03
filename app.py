@@ -289,9 +289,9 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
             for c in ws[ws.max_row]: c.font, c.fill, c.border = BOLD, HEAD, THIN
             pl = pl_sum = 0.0
             for p in personal:
-                ws.append([p['fio'], p['litry'] or '', p.get('ft') or '', p.get('post') or '', p.get('rub') or ''])
-                ws.cell(ws.max_row, 2).number_format = '# ##0,00'
-                ws.cell(ws.max_row, 5).number_format = '# ##0'
+                ws.append([p['fio'], p['litry'] if p['litry'] else '', p.get('ft') or '', p.get('post') or '', p.get('rub') if p.get('rub') else ''])
+                ws.cell(ws.max_row, 2).number_format = '#,##0.00'
+                ws.cell(ws.max_row, 5).number_format = '#,##0'
                 for c in ws[ws.max_row]: c.border = THIN
                 pl += p['litry'] or 0.0; pl_sum += p.get('rub') or 0.0
             ws.append(['ИТОГО', round(pl, 2), '', '', round(pl_sum, 2)])
@@ -489,7 +489,7 @@ def read_personal_fuel(folder):
                 return i
         return None
     c_fio = find('ф.и.о', 'фио', 'фам')
-    c_lit = find('заправк', excl=('руб', 'сумма', 'источник'))
+    c_lit = find('заправк', 'литр', 'кол-во', excl=('руб', 'сумма', 'источник', 'дата', 'чек', '№'))
     c_ft = find('вид топлива', 'топливо')
     c_post = find('поставщик')
     c_rub = find('заправка руб', 'заправка рубл', 'сумма')
@@ -506,6 +506,8 @@ def read_personal_fuel(folder):
         rub = num(rub_raw) if rub_raw else 0.0
         if not fio and not (litry or post or ft):
             continue                      # пустая строка
+        if not (litry or rub):
+            continue                      # строка без литров и без суммы — не заправка (02.12: корявые нули в рапорте)
         if not fio:
             fio = '(без Ф.И.О.)' + (' — ' + post if post else '')
         out.append(dict(fio=fio, litry=litry, ft=norm_fuel(ft), post=post, rub=rub))
