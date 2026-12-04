@@ -289,13 +289,14 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
             for c in ws[ws.max_row]: c.font, c.fill, c.border = BOLD, HEAD, THIN
             pl = pl_sum = 0.0
             for p in personal:
-                ws.append([p['fio'], p['litry'] if p['litry'] else '', p.get('ft') or '', p.get('post') or '', p.get('rub') if p.get('rub') else ''])
+                ws.append([p['fio'], p['litry'] if p['litry'] else '', p.get('ft') or '', p.get('post') or '', round(p.get('rub'), 2) if p.get('rub') else ''])
                 ws.cell(ws.max_row, 2).number_format = '#,##0.00'
-                ws.cell(ws.max_row, 5).number_format = '#,##0'
+                ws.cell(ws.max_row, 5).number_format = '#,##0.00'
                 for c in ws[ws.max_row]: c.border = THIN
                 pl += p['litry'] or 0.0; pl_sum += p.get('rub') or 0.0
             ws.append(['ИТОГО', round(pl, 2), '', '', round(pl_sum, 2)])
             for c in ws[ws.max_row]: c.font = BOLD
+            ws.cell(ws.max_row, 5).number_format = '#,##0.00'
     # Сверка топлива: заправка по поставщикам в разрезе видов топлива (сверять с выпиской кабинета)
     ftypes = sorted({norm_fuel((r.get('fuel_type') or '').strip()) for r in rows if (r.get('fuel') or 0)}
                     | {p.get('ft') for p in (personal or []) if p.get('ft')}, key=fuel_sort_key)
@@ -398,15 +399,15 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
     tot = dict(fuel=0.0, zat=0.0, rem=0.0, storona=0.0, by={ft: 0.0 for ft in ftypes})
     for k in order:
         a = agg[k]; zat = sum(a['items'].values())
-        byt = [round(a['fuel_by_type'].get(ft, 0.0)) for ft in ftypes]
-        ws.append([k[0], k[1]] + byt + [round(a['fuel']), round(zat), round(a['rem']), round(a['storona']), round(a['rem']+a['storona'])])
+        byt = [round(a['fuel_by_type'].get(ft, 0.0), 2) for ft in ftypes]
+        ws.append([k[0], k[1]] + byt + [round(a['fuel'], 2), round(zat, 2), round(a['rem'], 2), round(a['storona'], 2), round(a['rem']+a['storona'], 2)])
         for c in ws[ws.max_row]: c.border = THIN
-        for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '# ##0'
+        for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
         tot['fuel'] += a['fuel']; tot['zat'] += zat; tot['rem'] += a['rem']; tot['storona'] += a['storona']
         for ft in ftypes: tot['by'][ft] += a['fuel_by_type'].get(ft, 0.0)
-    ws.append(['ИТОГО',''] + [round(tot['by'][ft]) for ft in ftypes] + [round(tot['fuel']), round(tot['zat']), round(tot['rem']), round(tot['storona']), round(tot['rem']+tot['storona'])])
+    ws.append(['ИТОГО',''] + [round(tot['by'][ft], 2) for ft in ftypes] + [round(tot['fuel'], 2), round(tot['zat'], 2), round(tot['rem'], 2), round(tot['storona'], 2), round(tot['rem']+tot['storona'], 2)])
     for c in ws[ws.max_row]: c.font, c.border = BOLD, THIN
-    for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '# ##0'
+    for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
     ws.column_dimensions['A'].width = 16; ws.column_dimensions['B'].width = 26
     for i in range(3, ncol+1): ws.column_dimensions[get_column_letter(i)].width = 18
     # детализация затрат «как внесены»
@@ -420,11 +421,11 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
         if not a['items']: continue
         any_z = True
         for nm, s in a['items'].items():
-            ws.append([k[0], k[1], nm, round(s)]); ws.cell(ws.max_row, 4).number_format = '# ##0'
+            ws.append([k[0], k[1], nm, round(s, 2)]); ws.cell(ws.max_row, 4).number_format = '#,##0.00'
             for c in ws[ws.max_row]: c.border = THIN
-        ws.append(['', '', 'Итого по машине', round(sum(a['items'].values()))])
+        ws.append(['', '', 'Итого по машине', round(sum(a['items'].values()), 2)])
         for c in ws[ws.max_row]: c.font = BOLD
-        ws.cell(ws.max_row, 4).number_format = '# ##0'
+        ws.cell(ws.max_row, 4).number_format = '#,##0.00'
     if not any_z: ws.append(['', '', 'затрат не внесено', ''])
     # расшифровка реализации на сторону: какая машина по какой сторонней организации сколько
     if any(a['storona_by'] for a in agg.values()):
@@ -437,12 +438,12 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
             a = agg[k]
             if not a['storona_by']: continue
             for nm, s in sorted(a['storona_by'].items()):
-                ws.append([k[0], k[1], nm, round(s)]); ws.cell(ws.max_row, 4).number_format = '# ##0'
+                ws.append([k[0], k[1], nm, round(s, 2)]); ws.cell(ws.max_row, 4).number_format = '#,##0.00'
                 for c in ws[ws.max_row]: c.border = THIN
                 stot += s
-        ws.append(['', '', 'ИТОГО на сторону', round(stot)])
+        ws.append(['', '', 'ИТОГО на сторону', round(stot, 2)])
         for c in ws[ws.max_row]: c.font = BOLD
-        ws.cell(ws.max_row, 4).number_format = '# ##0'
+        ws.cell(ws.max_row, 4).number_format = '#,##0.00'
     # Заправки личных авто: отдельным блоком в конце — кол-во и сумма падают в реализацию
     # отдельно от машин (Лариса 23.11), пофамильно одним списком.
     if personal:
@@ -669,7 +670,7 @@ def selftest(outfile):
         rrh = [c.value for c in rr[2]]; rrow = dict(zip(rrh, [c.value for c in rr[3]]))
         assert rrow['Реализация на объекты РЭМ, руб']==62700, rrow['Реализация на объекты РЭМ, руб']
         assert rrow['Реализация на сторону, руб']==0, rrow['Реализация на сторону, руб']
-        assert rrow['Итого затрат, руб']==round(7907.36+24426.25+50000), rrow['Итого затрат, руб']
+        assert rrow['Итого затрат, руб']==round(7907.36+24426.25+50000, 2), rrow['Итого затрат, руб']
         assert rrow['Заправка ДТ, руб']==3000, rrow['Заправка ДТ, руб']
         # лёгкая техника: бензин разнесён по колонкам АИ-92 и АИ-95
         assert 'Заправка АИ-92, руб' in rrh and 'Заправка АИ-95, руб' in rrh, rrh
