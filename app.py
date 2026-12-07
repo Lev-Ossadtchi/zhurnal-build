@@ -200,6 +200,47 @@ def load_storona_objects(folder):
                     if r and r[0]: st.add(str(r[0]).strip().lower())
     return st
 
+def load_fuel_prices(folder):
+    """Месячные цены: лист «Цены топлива», столбцы Поставщик | Месяц | Цена за литр."""
+    path = os.path.join(folder, 'Настройки_журнал.xlsx')
+    prices = {}
+    if not os.path.exists(path):
+        return prices
+    wb = openpyxl.load_workbook(path, data_only=True)
+    if 'Цены топлива' not in wb.sheetnames:
+        return prices
+    for supplier, month, price, *_ in wb['Цены топлива'].iter_rows(min_row=2, values_only=True):
+        if not supplier and not month and price is None:
+            continue
+        if not isinstance(month, (datetime.date, datetime.datetime)) or num(price) <= 0:
+            raise ValueError('Цены топлива: укажите поставщика, дату месяца и положительную цену')
+        key = (nk(supplier), month.year, month.month)
+        if not key[0] or key in prices:
+            raise ValueError('Цены топлива: пустой или повторный поставщик за месяц')
+        prices[key] = num(price)
+    return prices
+
+def apply_fuel_prices(rows, prices):
+    """Явная сумма в журнале имеет приоритет; отсутствующие цены не считаем нулём."""
+    fixed = {'качканар база', 'кушва база', 'союзник'}
+    missing = set()
+    for r in rows:
+        supplier = nk(r.get('post') or r.get('fuel_src'))
+        if not r.get('fuel') or r.get('fuel_rub'):
+            continue
+        if supplier not in fixed:
+            missing.add(f"{r.get('post') or r.get('fuel_src') or 'не указан поставщик'} — нужна сумма вручную")
+            continue
+        date = r.get('date')
+        key = (supplier, date.year, date.month) if isinstance(date, (datetime.date, datetime.datetime)) else None
+        if key not in prices:
+            missing.add(f"{r.get('post') or r.get('fuel_src')} — {date:%m.%Y}" if key else f"{supplier} — нет даты")
+            continue
+        r['fuel_rub'] = round(r['fuel'] * prices[key], 2)
+    if missing:
+        raise ValueError('Не указана стоимость заправки: ' + ', '.join(sorted(missing))
+                         + '. Заполните сумму в журнале или месячную цену в настройках.')
+
 def suppliers_from(rows):
     """Список поставщиков из реальных данных (Поставщик или Источник заправки), по алфавиту."""
     seen = {}  # нормализованное имя -> первое встреченное написание (без дублей по регистру/пробелам)
@@ -392,7 +433,7 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
     ftypes = sorted({ft for a in agg.values() for ft in a['fuel_by_type']} | {'ДТ'}, key=fuel_sort_key)
     fuel_cols = ['Заправка %s, руб' % ft for ft in ftypes]
     header = ['Машина','Марка'] + fuel_cols + ['Заправка всего, руб','Итого затрат, руб',
-              'Реализация на объекты РЭМ, руб','Реализация на сторону, руб','Итого реализация, руб']
+              'Реализация на объекты РЭМ, руб','Реализация на сторону, руб','Итого реализация, руб','Прибыль, руб']
     ws.append(header)
     for c in ws[2]: c.font, c.fill, c.border = BOLD, HEAD, THIN
     ncol = len(header)
@@ -401,11 +442,15 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
         a = agg[k]; zat = sum(a['items'].values())
         byt = [round(a['fuel_by_type'].get(ft, 0.0), 2) for ft in ftypes]
         ws.append([k[0], k[1]] + byt + [round(a['fuel'], 2), round(zat, 2), round(a['rem'], 2), round(a['storona'], 2), round(a['rem']+a['storona'], 2)])
+        rowno = ws.max_row
+        ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(ncol-5)}{rowno}-{get_column_letter(ncol-4)}{rowno}')
         for c in ws[ws.max_row]: c.border = THIN
         for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
         tot['fuel'] += a['fuel']; tot['zat'] += zat; tot['rem'] += a['rem']; tot['storona'] += a['storona']
         for ft in ftypes: tot['by'][ft] += a['fuel_by_type'].get(ft, 0.0)
     ws.append(['ИТОГО',''] + [round(tot['by'][ft], 2) for ft in ftypes] + [round(tot['fuel'], 2), round(tot['zat'], 2), round(tot['rem'], 2), round(tot['storona'], 2), round(tot['rem']+tot['storona'], 2)])
+    rowno = ws.max_row
+    ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(ncol-5)}{rowno}-{get_column_letter(ncol-4)}{rowno}')
     for c in ws[ws.max_row]: c.font, c.border = BOLD, THIN
     for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
     ws.column_dimensions['A'].width = 16; ws.column_dimensions['B'].width = 26
@@ -519,6 +564,7 @@ def read_personal_fuel(folder):
 
 def run(folder, log=print):
     rows, skipped, salaries = read_edinaya(folder)
+    apply_fuel_prices(rows, load_fuel_prices(folder))
     norms, npath = load_norms(folder)
     storona = load_storona_objects(folder)
     personal = read_personal_fuel(folder)
@@ -672,6 +718,17 @@ def selftest(outfile):
         assert rrow['Реализация на сторону, руб']==0, rrow['Реализация на сторону, руб']
         assert rrow['Итого затрат, руб']==round(7907.36+24426.25+50000, 2), rrow['Итого затрат, руб']
         assert rrow['Заправка ДТ, руб']==3000, rrow['Заправка ДТ, руб']
+        assert rrow['Прибыль, руб'] == '=J3-F3-G3', rrow['Прибыль, руб']
+        checks = [dict(post='Кушва база', date=datetime.date(2026, 12, 1), fuel=10, fuel_rub=0),
+                  dict(post='Лукойл', date=datetime.date(2026, 12, 1), fuel=2, fuel_rub=123)]
+        apply_fuel_prices(checks, {('кушва база', 2026, 12): 60})
+        assert [x['fuel_rub'] for x in checks] == [600, 123]
+        try:
+            apply_fuel_prices([dict(post='ГП', date=datetime.date(2026, 12, 1), fuel=1, fuel_rub=0)], {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Отсутствующую ручную сумму топлива нельзя считать нулём')
         # лёгкая техника: бензин разнесён по колонкам АИ-92 и АИ-95
         assert 'Заправка АИ-92, руб' in rrh and 'Заправка АИ-95, руб' in rrh, rrh
         lrow = None
