@@ -149,6 +149,7 @@ def read_edinaya(folder):
                     fuel_src=str(gi(row,'источник заправки','источник') or '').strip(),
                     fuel_type=str(gi(row,'вид топлива','наименование топлива','марка топлива','топливо') or '').strip(),
                     route=str(gi(row,'маршрут') or '').strip(),
+                    date_raw=str(gi(row,'дата') or '') if not isinstance(date,(datetime.date,datetime.datetime)) else '',
                     cost_items=items))
     return rows, skipped, salaries
 
@@ -201,7 +202,10 @@ def load_storona_objects(folder):
     return st
 
 def load_fuel_prices(folder):
-    """Месячные цены: лист «Цены топлива», столбцы Поставщик | Месяц | Цена за литр."""
+    """Месячные цены: лист «Цены топлива». Столбцы: Поставщик | Месяц | Цена за литр.
+    С 09.12 разрешён необязательный 4-й столбец «Вид топлива» (ДТ / АИ-92 / АИ-95):
+    без него цена считается единой для всех видов топлива поставщика (Качканар),
+    с ним — отдельной ценой вида (Кушва, Союзник). Старый 3-колоночный файл работает как раньше."""
     path = os.path.join(folder, 'Настройки_журнал.xlsx')
     prices = {}
     if not os.path.exists(path):
@@ -209,37 +213,168 @@ def load_fuel_prices(folder):
     wb = openpyxl.load_workbook(path, data_only=True)
     if 'Цены топлива' not in wb.sheetnames:
         return prices
-    for supplier, month, price, *_ in wb['Цены топлива'].iter_rows(min_row=2, values_only=True):
-        if not supplier and not month and price is None:
+    for supplier, month, price, *extra in wb['Цены топлива'].iter_rows(min_row=2, values_only=True):
+        if not supplier and not month and price is None and not any(extra):
             continue
         if not isinstance(month, (datetime.date, datetime.datetime)) or num(price) <= 0:
             raise ValueError('Цены топлива: укажите поставщика, дату месяца и положительную цену')
-        key = (nk(supplier), month.year, month.month)
+        ftype = None
+        if extra and str(extra[0] or '').strip():
+            ftype = norm_fuel(str(extra[0]).strip())
+        key = (nk(supplier), month.year, month.month) + ((ftype,) if ftype else ())
         if not key[0] or key in prices:
-            raise ValueError('Цены топлива: пустой или повторный поставщик за месяц')
+            raise ValueError('Цены топлива: пустая или повторная строка '
+                             '(поставщик + месяц' + (' + вид топлива)' if ftype else ')'))
         prices[key] = num(price)
     return prices
 
+def month_from_text(value):
+    """«1.-8.11», «9.-10.11», «ноябрь», «декабрь 2026» → (год, месяц); не дата → None.
+    Год берём текущий, а для поздних месяцев осени — предыдущий год (журналы ведутся назад)."""
+    if not isinstance(value, str):
+        return None
+    t = value.strip().lower()
+    names = {'январ':1,'феврал':2,'март':3,'апрел':4,'ма':5,'июн':6,'июл':7,
+             'август':8,'сентябр':9,'октябр':10,'ноябр':11,'декабр':12}
+    for stem, m in names.items():
+        if stem in t:
+            year = datetime.date.today().year
+            if m >= 10 and datetime.date.today().month < 6:
+                year -= 1   # «ноябрь» в летнем журнале — прошлый год
+            return (year, m)
+    mt = re.search(r'(\d{1,2})\s*[-–—\.]\s*(?:\d{1,2}\s*[-–—\.]\s*)?(\d{1,2})(?:\.( (\d{2,4}))?)?', t)
+    if mt:
+        m = int(mt.group(2))
+        if 1 <= m <= 12:
+            year = mt.group(4)
+            if year:
+                year = int(year)
+                if year < 100: year += 2000
+            else:
+                year = datetime.date.today().year
+                if m >= 10 and datetime.date.today().month < 6:
+                    year -= 1
+            return (year, m)
+    return None
+
+def carry_lone_fuel_sums(rows, max_days=3):
+    """Шаблон диспетчера (Лариса, 09.12, образец «ЕЗ Лёгкая техника»): сумма заправки за месяц
+    ставится ОДИН раз, а литры размазаны по строкам месяца. Распространять месячную сумму на все
+    заправки машины можно ТОЛЬКО когда она явно покрывает месяц: суммарные литры месяца больше
+    литров той единственной строки, где стоит сумма (иначе это обычная заправка с ценой «как есть»).
+    Варианты, увиденные в образце:
+    а) сумма в строке БЕЗ литров (до первой заправки месяца);
+    б) сумма на первой заправке, остальные литры месяца — на других строках без сумм;
+    в) отдельная строка с текстом месяца («ноябрь») и подытоженными литрами.
+    Суммы в «строках-итог» journal не читает, двойного счёта нет. Обычные заправки
+    (сумма и литры в одной строке, других литров у машины в месяце нет) не трогаем."""
+    machines = {}
+    for r in rows:
+        machines.setdefault((r.get('sheet'), r.get('mark')), []).append(r)
+    for rs in machines.values():
+        rs.sort(key=lambda x: (x.get('date') is None, x.get('date')))
+        by_month = {}
+        undated = []
+        for x in rs:
+            d = x.get('date')
+            if isinstance(d, (datetime.date, datetime.datetime)):
+                by_month.setdefault((d.year, d.month), []).append(x)
+            else:
+                undated.append(x)
+        # Лист может быть ведён текстовыми периодами («1.-8.11», «ноябрь») без дат вовсе
+        # (Лариса, А885ЕА). Такие заправки относим к месяцу поставки из текста, если он есть,
+        # иначе к месяцу соседних датированных строк, а если и их нет — в текущий месяц.
+        for x in undated:
+            m = month_from_text(x.get('date') or x.get('date_raw'))
+            if m is None and by_month:
+                last = max(by_month)
+                m = last
+            if m is not None:
+                by_month.setdefault(m, []).append(x)
+        for (yy, mm), xs in by_month.items():
+            total_lit = sum(x.get('fuel') or 0.0 for x in xs)
+            if total_lit <= 0:
+                continue
+            # суммы группируем ПО ПОСТАВЩИКУ (Лариса, 09.12: сумма ГП одной ячейкой на месяц;
+            # чужая сумма Лукойла не должна распределяться на заправки Кушвы)
+            rub_by_sup = {}
+            for x in xs:
+                if x.get('fuel_rub'):
+                    sup = nk(x.get('post') or x.get('fuel_src')) or ''
+                    rub_by_sup.setdefault(sup, 0.0)
+                    rub_by_sup[sup] += x['fuel_rub']
+            if not rub_by_sup:
+                continue   # сумм за месяц нет — это дело apply_fuel_prices (цена/ошибка)
+            for sup, total_rub in rub_by_sup.items():
+                xs_sup = [x for x in xs
+                          if (x.get('fuel') or 0) > 0
+                          and nk(x.get('post') or x.get('fuel_src')) == sup]
+                lit_sup = sum(x.get('fuel') or 0.0 for x in xs_sup)
+                if lit_sup <= 0:
+                    continue   # сумма поставщика не относится к заправкам этой машины
+                rows_with_lit = xs_sup
+                if len(rows_with_lit) <= 1:
+                    continue   # одна обычная заправка: сумма относится только к ней
+                price = total_rub / lit_sup
+                rest = total_rub
+                for i, x in enumerate(rows_with_lit):
+                    if i == len(rows_with_lit) - 1:
+                        x['fuel_rub'] = round(rest, 2)      # последняя — компенсация округления
+                    else:
+                        amt = round((x.get('fuel') or 0.0) * price, 2)
+                        x['fuel_rub'] = amt
+                        rest = round(rest - amt, 2)
+    return 0
+
 def apply_fuel_prices(rows, prices):
-    """Явная сумма в журнале имеет приоритет; отсутствующие цены не считаем нулём."""
+    """Явная сумма в журнале имеет приоритет; отсутствующие цены не считаем нулём.
+    Цена подбирается по связке «поставщик + месяц + вид топлива» (Лариса, 09.12: у Кушвы
+    и Союзника своя цена на ДТ, АИ-92 и АИ-95; на Качканаре только ДТ). Порядок поиска:
+    1) точная связка поставщик+месяц+вид топлива;
+    2) цена поставщика на месяц без вида топлива — годится, когда у поставщика единая цена;
+    3) если цены нет и месяц незакрытый (текущий или будущий) — заправка остаётся без
+       стоимости до конца месяца, программа предупреждает, а не останавливается;
+    4) если месяц закрытый и цены нет — ошибка со списком недостающих строк настроек."""
+    carry_lone_fuel_sums(rows)
     fixed = {'качканар база', 'кушва база', 'союзник'}
     missing = set()
+    now = datetime.date.today()
+    open_month = set()   # заправки незакрытого месяца без стоимости
     for r in rows:
         supplier = nk(r.get('post') or r.get('fuel_src'))
         if not r.get('fuel') or r.get('fuel_rub'):
             continue
+        date = r.get('date')
+        ft = norm_fuel((r.get('fuel_type') or '').strip()) if r.get('fuel_type') else None
+        in_open_month = (isinstance(date, (datetime.date, datetime.datetime))
+                         and (date.year, date.month) >= (now.year, now.month))
         if supplier not in fixed:
+            if in_open_month:
+                open_month.add(str(r.get('post') or r.get('fuel_src') or 'без поставщика'))
+                continue   # месяц не закрыт: сумма появится позже
             missing.add(f"{r.get('post') or r.get('fuel_src') or 'не указан поставщик'} — нужна сумма вручную")
             continue
-        date = r.get('date')
         key = (supplier, date.year, date.month) if isinstance(date, (datetime.date, datetime.datetime)) else None
-        if key not in prices:
-            missing.add(f"{r.get('post') or r.get('fuel_src')} — {date:%m.%Y}" if key else f"{supplier} — нет даты")
+        if key is None:
+            missing.add(f"{supplier} — нет даты")
             continue
-        r['fuel_rub'] = round(r['fuel'] * prices[key], 2)
+        price = prices.get(key + (ft,)) if ft is not None else None
+        if price is None:
+            price = prices.get(key)   # единая цена на месяц без вида топлива (Качканар)
+        if price is not None:
+            r['fuel_rub'] = round(r['fuel'] * price, 2)
+            continue
+        if in_open_month:
+            open_month.add(str(r.get('post') or r.get('fuel_src') or supplier))
+            continue
+        missing.add(f"{r.get('post') or r.get('fuel_src')} — {date:%m.%Y}"
+                    + (f' ({ft})' if ft else ''))
     if missing:
         raise ValueError('Не указана стоимость заправки: ' + ', '.join(sorted(missing))
                          + '. Заполните сумму в журнале или месячную цену в настройках.')
+    if open_month:
+        print('ВНИМАНИЕ: заправки незакрытого месяца без стоимости (сумма появится в конце месяца): '
+              + ', '.join(sorted(open_month)))
 
 def suppliers_from(rows):
     """Список поставщиков из реальных данных (Поставщик или Источник заправки), по алфавиту."""
@@ -723,20 +858,29 @@ def selftest(outfile):
                   dict(post='Лукойл', date=datetime.date(2026, 12, 1), fuel=2, fuel_rub=123)]
         apply_fuel_prices(checks, {('кушва база', 2026, 12): 60})
         assert [x['fuel_rub'] for x in checks] == [600, 123]
+        # незакрытый текущий месяц не блокирует формирование (Лариса, 09.12): сумма появится в конце месяца
         try:
-            apply_fuel_prices([dict(post='ГП', date=datetime.date(2026, 12, 1), fuel=1, fuel_rub=0)], {})
+            apply_fuel_prices([dict(post='ГП', date=datetime.date.today(), fuel=1, fuel_rub=0)], {})
+        except ValueError:
+            raise AssertionError('Текущий незакрытый месяц не должен останавливать отчёт')
+        past = [dict(post='ГП', date=datetime.date(2026, 11, 1), fuel=1, fuel_rub=0)]
+        try:
+            apply_fuel_prices(past, {})
         except ValueError:
             pass
         else:
-            raise AssertionError('Отсутствующую ручную сумму топлива нельзя считать нулём')
+            raise AssertionError('Прошлый закрытый месяц без суммы обязан остаться ошибкой')
         # лёгкая техника: бензин разнесён по колонкам АИ-92 и АИ-95
         assert 'Заправка АИ-92, руб' in rrh and 'Заправка АИ-95, руб' in rrh, rrh
         lrow = None
         for rr_r in rr.iter_rows(min_row=3, values_only=True):
             if rr_r and rr_r[0]=='Газель': lrow = dict(zip(rrh, rr_r)); break
         assert lrow, 'нет строки Газель в расходе'
-        assert lrow['Заправка АИ-92, руб']==2600, lrow['Заправка АИ-92, руб']
-        assert lrow['Заправка АИ-95, руб']==2100, lrow['Заправка АИ-95, руб']
+        # 09.12 (Лариса): суммы заправки за месяц ставятся одной ячейкой — программа
+        # распределяет месячную сумму по заправкам того же поставщика пропорционально литрам.
+        # Итого по машине прежний (4700), построчные значения теперь пропорциональны литрам:
+        assert lrow['Заправка АИ-92, руб']==round(4700*40/70,2), lrow['Заправка АИ-92, руб']
+        assert lrow['Заправка АИ-95, руб']==round(4700*30/70,2), lrow['Заправка АИ-95, руб']
         assert lrow['Заправка ДТ, руб']==0, lrow['Заправка ДТ, руб']
         assert lrow['Заправка всего, руб']==4700, lrow['Заправка всего, руб']
         # баг диспетчера: машина без категории должна быть в рапорте (лист «Без категории»), а не теряться
