@@ -328,15 +328,15 @@ def carry_lone_fuel_sums(rows, max_days=3):
 
 def apply_fuel_prices(rows, prices):
     """Явная сумма в журнале имеет приоритет; отсутствующие цены не считаем нулём.
-    Цена подбирается по связке «поставщик + месяц + вид топлива» (Лариса, 09.12: у Кушвы
-    и Союзника своя цена на ДТ, АИ-92 и АИ-95; на Качканаре только ДТ). Порядок поиска:
-    1) точная связка поставщик+месяц+вид топлива;
-    2) цена поставщика на месяц без вида топлива — годится, когда у поставщика единая цена;
-    3) если цены нет и месяц незакрытый (текущий или будущий) — заправка остаётся без
-       стоимости до конца месяца, программа предупреждает, а не останавливается;
-    4) если месяц закрытый и цены нет — ошибка со списком недостающих строк настроек."""
+    С 10.12 (Лариса: «если в цену топлива добавлю ГП, посчитает?») цена из настроек
+    применяется к ЛЮБОМУ поставщику, не только к трём базам. Порядок на строку:
+    1) явная сумма в журнале — приоритет;
+    2) месячная сумма одной ячейкой — распределяется по заправкам поставщика (carry);
+    3) цена по связке «поставщик + месяц + вид топлива»;
+    4) цена «поставщик + месяц» без вида топлива (единая цена, как на Качканаре);
+    5) нет ни суммы, ни цены: незакрытый месяц — предупреждение (сумма появится
+       в конце месяца), закрытый месяц — ошибка со списком недостающего."""
     carry_lone_fuel_sums(rows)
-    fixed = {'качканар база', 'кушва база', 'союзник'}
     missing = set()
     now = datetime.date.today()
     open_month = set()   # заправки незакрытого месяца без стоимости
@@ -348,15 +348,9 @@ def apply_fuel_prices(rows, prices):
         ft = norm_fuel((r.get('fuel_type') or '').strip()) if r.get('fuel_type') else None
         in_open_month = (isinstance(date, (datetime.date, datetime.datetime))
                          and (date.year, date.month) >= (now.year, now.month))
-        if supplier not in fixed:
-            if in_open_month:
-                open_month.add(str(r.get('post') or r.get('fuel_src') or 'без поставщика'))
-                continue   # месяц не закрыт: сумма появится позже
-            missing.add(f"{r.get('post') or r.get('fuel_src') or 'не указан поставщик'} — нужна сумма вручную")
-            continue
         key = (supplier, date.year, date.month) if isinstance(date, (datetime.date, datetime.datetime)) else None
         if key is None:
-            missing.add(f"{supplier} — нет даты")
+            missing.add(f"{r.get('post') or r.get('fuel_src') or 'без поставщика'} — нет даты")
             continue
         price = prices.get(key + (ft,)) if ft is not None else None
         if price is None:
@@ -364,11 +358,11 @@ def apply_fuel_prices(rows, prices):
         if price is not None:
             r['fuel_rub'] = round(r['fuel'] * price, 2)
             continue
+        disp = str(r.get('post') or r.get('fuel_src') or 'без поставщика')
         if in_open_month:
-            open_month.add(str(r.get('post') or r.get('fuel_src') or supplier))
-            continue
-        missing.add(f"{r.get('post') or r.get('fuel_src')} — {date:%m.%Y}"
-                    + (f' ({ft})' if ft else ''))
+            open_month.add(disp)
+            continue   # месяц не закрыт: сумма появится позже
+        missing.add(f"{disp} — {date:%m.%Y}" + (f' ({ft})' if ft else ' — нужна сумма вручную или цена в настройках'))
     if missing:
         raise ValueError('Не указана стоимость заправки: ' + ', '.join(sorted(missing))
                          + '. Заполните сумму в журнале или месячную цену в настройках.')
