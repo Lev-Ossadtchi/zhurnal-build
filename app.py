@@ -336,6 +336,14 @@ def apply_fuel_prices(rows, prices):
     4) цена «поставщик + месяц» без вида топлива (единая цена, как на Качканаре);
     5) нет ни суммы, ни цены: незакрытый месяц — предупреждение (сумма появится
        в конце месяца), закрытый месяц — ошибка со списком недостающего."""
+    no_date_warn.clear()
+    for r in rows:   # текстовые даты («05.12.2026») приводим к датам до любых сортировок;
+        d0 = r.get('date')   # datetime сужаем до date, чтобы типы не смешивались в сортировках
+        if isinstance(d0, str):
+            d = parse_date_any(d0)
+            if d is not None: r['date'] = d
+        elif isinstance(d0, datetime.datetime):
+            r['date'] = d0.date()
     carry_lone_fuel_sums(rows)
     missing = set()
     now = datetime.date.today()
@@ -344,13 +352,27 @@ def apply_fuel_prices(rows, prices):
         supplier = nk(r.get('post') or r.get('fuel_src'))
         if not r.get('fuel') or r.get('fuel_rub'):
             continue
-        date = r.get('date')
+        date = parse_date_any(r.get('date'))
+        if date is not None: r['date'] = date
         ft = norm_fuel((r.get('fuel_type') or '').strip()) if r.get('fuel_type') else None
         in_open_month = (isinstance(date, (datetime.date, datetime.datetime))
                          and (date.year, date.month) >= (now.year, now.month))
         key = (supplier, date.year, date.month) if isinstance(date, (datetime.date, datetime.datetime)) else None
         if key is None:
-            missing.add(f"{r.get('post') or r.get('fuel_src') or 'без поставщика'} — нет даты")
+            # дата не заполнена: НЕ блокируем отчёт — считаем по последней известной цене
+            # этого поставщика и вида топлива (Лариса/диспетчер, 15.12: «Союзник — нет даты»)
+            disp = str(r.get('post') or r.get('fuel_src') or 'без поставщика')
+            cands = [k for k in prices if k[0] == supplier
+                     and ((ft is not None and len(k) == 4 and k[3] == ft)
+                          or (ft is None and len(k) == 3))]
+            if cands:
+                k = max(cands)
+                r['fuel_rub'] = round(r['fuel'] * prices[k], 2)
+                no_date_warn.append(f"{disp}: {r['fuel']} л — дата в журнале не заполнена, "
+                                    f"цена взята последняя известная {prices[k]} ₽/л ({k[2]:02}.{k[1]}). Заполните дату.")
+            else:
+                no_date_warn.append(f"{disp}: {r['fuel']} л — дата не заполнена и цены поставщика в настройках нет, "
+                                    "стоимость не посчитана. Заполните дату или цену.")
             continue
         price = prices.get(key + (ft,)) if ft is not None else None
         if price is None:
@@ -369,6 +391,19 @@ def apply_fuel_prices(rows, prices):
     if open_month:
         print('ВНИМАНИЕ: заправки незакрытого месяца без стоимости (сумма появится в конце месяца): '
               + ', '.join(sorted(open_month)))
+
+def parse_date_any(v):
+    """Дата из ячейки: datetime как есть, строку — пробуем частые форматы (Лариса, 15.12:
+    заправка с текстовой датой падала как «нет даты» и блокировала весь отчёт)."""
+    if isinstance(v, (datetime.date, datetime.datetime)): return v
+    s = str(v or '').strip()
+    if not s: return None
+    for fmt in ('%d.%m.%Y','%d.%m.%y','%Y-%m-%d','%d/%m/%Y','%d-%m-%Y','%d.%m'):
+        try: return datetime.datetime.strptime(s, fmt).date()
+        except ValueError: pass
+    return None
+
+no_date_warn = []   # предупреждения «заправка без даты», показываются в отчёте (лист «Замечания»)
 
 def suppliers_from(rows):
     """Список поставщиков из реальных данных (Поставщик или Источник заправки), по алфавиту."""
@@ -517,6 +552,13 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
         for c in sv[sv.max_row]: c.font, c.border = BOLD, THIN
         sv.column_dimensions['A'].width = 22
         sv.freeze_panes = 'B3'
+    if no_date_warn:
+        z = wb.create_sheet('Замечания')
+        z.append(['ЗАМЕЧАНИЯ — заправки без даты в журнале (стоимость посчитана по последней известной цене; заполните дату!)'])
+        z['A1'].font = BOLD
+        for wline in no_date_warn:
+            z.append([wline])
+        z.column_dimensions['A'].width = 120
     wb.save(outpath)
     return {c: len(by_cat.get(c,[])) for c in ['АТ','ТТ','наши']}
 
@@ -650,6 +692,13 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
         ws.append(['ИТОГО', round(sum(p['litry'] for p in personal), 2), '', '', round(pl_sum, 2)])
         for c in ws[ws.max_row]: c.font = BOLD
         ws.cell(ws.max_row, 5).number_format = '# ##0'
+    if no_date_warn:
+        z = wb.create_sheet('Замечания')
+        z.append(['ЗАМЕЧАНИЯ — заправки без даты в журнале (стоимость посчитана по последней известной цене; заполните дату!)'])
+        z['A1'].font = BOLD
+        for wline in no_date_warn:
+            z.append([wline])
+        z.column_dimensions['A'].width = 120
     wb.save(outpath)
     return {'машин': len(agg), 'затраты': round(tot['zat']), 'реализация': round(tot['rem']+tot['storona'])}
 
@@ -1104,14 +1153,17 @@ def main():
                  'В этой папке не нашёл данных.\n\nПоложите книги единой записи в эту же папку, '
                  'рядом с программой, и запустите снова.')
             return
+        warn_txt = ''
+        if no_date_warn:
+            warn_txt = '\n\n⚠ ЗАМЕЧАНИЯ (см. лист «Замечания» в файлах):\n  - ' + '\n  - '.join(no_date_warn)
         show('Общий журнал',
              'Готово.\n\nОбработано строк: %d\nМашин в расходе: %s, реализация: %s руб\n\n'
              'Создано в этой папке, рядом с программой:\n  Рапорт (собран).xlsx\n  '
              'Расход-реализация (собран).xlsx\n\n'
              'Автосохранение в облако: %s\n\n'
              'В Расход-реализация затраты выводятся так, как внесены в единую запись (статья и сумма), '
-             'плюс Итого затрат по машине. Реализация по умолчанию идёт на объекты РЭМ.'
-             % (n, rst.get('машин'), rst.get('реализация'), cloud_msg))
+             'плюс Итого затрат по машине. Реализация по умолчанию идёт на объекты РЭМ.%s'
+             % (n, rst.get('машин'), rst.get('реализация'), cloud_msg, warn_txt))
     except PermissionError as pe:
         fn = os.path.basename(getattr(pe, 'filename', '') or '') or 'Рапорт (собран).xlsx'
         show('Общий журнал',
