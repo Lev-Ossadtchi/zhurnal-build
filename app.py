@@ -396,10 +396,12 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
             cat = OTHER
         by_cat.setdefault(cat, []).append(r)
     cols = (['№ путевого','Дата','Ф.И.О.','Марка','Гос.№','спидометр нач','спидометр кон','мотосчётчик нач','мотосчётчик кон','бак нач']
-            + suppliers + ['Заправка общая','Вид топлива','Заправка по ГЛОНАСС','Расхождение (чек-ГЛОНАСС)','бак кон','м/ч','Пробег','расход норма','расход факт','экономия','Стоимость работы','Вид работ','Часы','Маршрут'])
+            + suppliers + ['Заправка ДТ, л','Заправка АИ-92, л','Заправка АИ-95, л','Заправка общая','Вид топлива','Заправка по ГЛОНАСС','Расхождение (чек-ГЛОНАСС)','бак кон','м/ч','Пробег','расход норма','расход факт','экономия','Расход ДТ, л','Расход АИ-92, л','Расход АИ-95, л','Стоимость работы','Вид работ','Часы','Маршрут'])
     supmap = {nk(s): s for s in suppliers}  # нормализованное имя -> столбец (пробелы/регистр не мешают)
     def emit_machine(ws, group):
         sums = dict(hours=0.0, stoim=0.0, fuel=0.0, glonas=0.0, rashod=0.0, probeg=0.0, fakt=0.0, bysup={s:0.0 for s in suppliers})
+        # 15.12 (бухгалтерия): итого в разрезе вида бензина — сбрасывается на каждую машину
+        lit_byft = {'ДТ': 0.0, 'АИ-92': 0.0, 'АИ-95': 0.0}; rashod_byft = {'ДТ': 0.0, 'АИ-92': 0.0, 'АИ-95': 0.0}
         g = sorted(group, key=lambda x: x['date'].toordinal() if isinstance(x['date'], (datetime.date, datetime.datetime)) else 10**9)
         for r in g:
             nm = norms.get(nk(r['sheet'])) or norms.get(nk(r['mark'])) or {}
@@ -414,13 +416,25 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
             sup = r['post'] or r.get('fuel_src','')
             col = supmap.get(nk(sup))  # сопоставление без учёта лишних пробелов и регистра
             if col and r['fuel']: zap[col] = r['fuel']
+            # 15.12 (Лариса, бухгалтерия): итого заправки и расхода — в разрезе вида бензина.
+            # Виды вне трёх колонок (напр. АИ-98) в разрез не попадают, но остаются
+            # в «Заправка общая» и «Вид топлива», чтобы суммы не расходились.
+            ft = norm_fuel(r.get('fuel_type'))
+            byft = {'ДТ':'', 'АИ-92':'', 'АИ-95':''}
+            if r['fuel'] and ft in byft: byft[ft] = round(r['fuel'], 2)
+            rash_cell = round(rashod, 2) if (r['fuel'] or r['glonas']) else ''
             stoim = r.get('stoim') or ((r.get('hours',0) or 0)*(r.get('price',0) or 0))
             line = [r['putlist'], r['date'], r['fio'], r['mark'], r['sheet'], r['sp0'] or '', r['sp1'] or '',
                     r['mh0'] or '', r['mh1'] or '', b0 or ''] + [zap[s] for s in suppliers] + \
-                   [r['fuel'] or '', r.get('fuel_type','') or '', r['glonas'] or '', rashod if (r['fuel'] or r['glonas']) else '',
+                   [byft['ДТ'], byft['АИ-92'], byft['АИ-95'],
+                    r['fuel'] or '', r.get('fuel_type','') or '', r['glonas'] or '', rashod if (r['fuel'] or r['glonas']) else '',
                     b1 or '', mch or '', probeg or '', norma, fakt, econ,
+                    rash_cell if ft=='ДТ' else '', rash_cell if ft=='АИ-92' else '', rash_cell if ft=='АИ-95' else '',
                     round(stoim) if stoim else '', r['work'], r['hours'] or '', r.get('route') or '']
             ws.append(line); ws.cell(ws.max_row, 2).number_format = 'DD.MM.YYYY'
+            if ft in rashod_byft:
+                if (r['fuel'] or r['glonas']): rashod_byft[ft] = round(rashod_byft[ft] + rashod, 2)
+                lit_byft[ft] = round(lit_byft[ft] + (r['fuel'] or 0), 2)
             sums['hours'] += r['hours'] or 0; sums['stoim'] += stoim or 0; sums['fuel'] += r['fuel'] or 0
             sums['glonas'] += r['glonas'] or 0; sums['rashod'] += rashod
             sums['probeg'] += probeg; sums['fakt'] += fakt
@@ -429,8 +443,10 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
         m = g[0]
         itg = ['', '', 'ИТОГО '+str(m['sheet']), m['mark'], str(m['sheet']), '', '', '', '', ''] \
               + [round(sums['bysup'][s], 2) or '' for s in suppliers] \
+              + [round(lit_byft[k], 2) or '' for k in ('ДТ','АИ-92','АИ-95')] \
               + [round(sums['fuel'], 2) or '', '', round(sums['glonas'], 2) or '', round(sums['rashod'], 2) or '',
                  '', '', round(sums['probeg']) or '', '', round(sums['fakt'], 2) or '', '',
+                 round(rashod_byft.get('ДТ',0),2) or '', round(rashod_byft.get('АИ-92',0),2) or '', round(rashod_byft.get('АИ-95',0),2) or '',
                  round(sums['stoim']) or '', '', round(sums['hours']) or '', '']
         ws.append(itg)
         for c in ws[ws.max_row]: c.font = BOLD
