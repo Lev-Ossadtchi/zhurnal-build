@@ -485,6 +485,21 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
                  round(sums['stoim']) or '', '', round(sums['hours']) or '', '']
         ws.append(itg)
         for c in ws[ws.max_row]: c.font = BOLD
+        # 16.12 (бухгалтерия): итоги по видам топлива отдельными строками под машиной
+        ft_cols = {'ДТ': ('Заправка ДТ, л', 'Расход ДТ, л'),
+                   'АИ-92': ('Заправка АИ-92, л', 'Расход АИ-92, л'),
+                   'АИ-95': ('Заправка АИ-95, л', 'Расход АИ-95, л')}
+        idx = {h: i+1 for i, h in enumerate(cols) if h}
+        for k in ('ДТ', 'АИ-92', 'АИ-95'):
+            row = [''] * len(cols)
+            row[2] = 'ИТОГО ' + k
+            row[4] = str(m['sheet'])
+            zc, rc = ft_cols[k]
+            row[idx[zc]-1] = round(lit_byft.get(k, 0.0), 2) or ''
+            row[idx[rc]-1] = round(rashod_byft.get(k, 0.0), 2) or ''
+            ws.append(row)
+        for rr in range(ws.max_row-3, ws.max_row+1):
+            for c in ws[rr]: c.font = BOLD
     cats_to_emit = KNOWN + ([OTHER] if by_cat.get(OTHER) else [])
     for cat in cats_to_emit:
         ws = wb.create_sheet(cat)
@@ -552,6 +567,29 @@ def build_report(rows, norms, outpath, suppliers=None, personal=None):
         for c in sv[sv.max_row]: c.font, c.border = BOLD, THIN
         sv.column_dimensions['A'].width = 22
         sv.freeze_panes = 'B3'
+    # 16.12 (бухгалтерия): сводка итогов по видам топлива за каждый месяц
+    mon = {}
+    for r in rows:
+        d = parse_date_any(r.get('date'))
+        if not d or not r.get('fuel'): continue
+        ft = norm_fuel(r.get('fuel_type'))
+        m0 = (d.year, d.month)
+        cell = mon.setdefault(m0, {'ДТ': [0.0, 0.0], 'АИ-92': [0.0, 0.0], 'АИ-95': [0.0, 0.0]})
+        cell[ft][0] += r['fuel']
+        cell[ft][1] += r.get('fuel_rub', 0.0) or 0.0
+    if mon:
+        z = wb.create_sheet('Итоги по видам топлива')
+        z.append(['Итоги заправок по видам топлива за месяц (литры / рубли)'])
+        z['A1'].font = BOLD
+        z.append(['Месяц', 'ДТ, л', 'АИ-92, л', 'АИ-95, л', 'ДТ, руб', 'АИ-92, руб', 'АИ-95, руб', 'Всего, руб'])
+        for c in z[2]: c.font, c.fill, c.border = BOLD, HEAD, THIN
+        for m0 in sorted(mon):
+            c0 = mon[m0]
+            lit = [round(c0[k][0], 2) for k in ('ДТ', 'АИ-92', 'АИ-95')]
+            rub = [round(c0[k][1], 2) for k in ('ДТ', 'АИ-92', 'АИ-95')]
+            z.append(['%02d.%d' % (m0[1], m0[0])] + lit + rub + [round(sum(rub), 2)])
+        for col, wdt in zip('ABCDEFGH', (10, 10, 12, 12, 12, 14, 14, 14)):
+            z.column_dimensions[col].width = wdt
     if no_date_warn:
         z = wb.create_sheet('Замечания')
         z.append(['ЗАМЕЧАНИЯ — заправки без даты в журнале (стоимость посчитана по последней известной цене; заполните дату!)'])
