@@ -201,6 +201,25 @@ def load_storona_objects(folder):
                     if r and r[0]: st.add(str(r[0]).strip().lower())
     return st
 
+def load_payroll_percent(folder):
+    """Процент начислений на ЗП из Настройки_журнал.xlsx, лист «Начисления на ЗП»
+    (в A1 — слово «процент», в B1 — число). Листа нет или пусто -> 0."""
+    path = os.path.join(folder, 'Настройки_журнал.xlsx')
+    if not os.path.exists(path): return 0.0
+    try:
+        wb = openpyxl.load_workbook(path, data_only=True)
+        if 'Начисления на ЗП' not in wb.sheetnames: return 0.0
+        ws = wb['Начисления на ЗП']
+        for r in range(1, ws.max_row+1):
+            a = str(ws.cell(r,1).value or '').lower()
+            if 'процент' in a:
+                v = ws.cell(r,2).value
+                if v is None: return 0.0
+                return float(str(v).replace(',', '.').replace('%','').strip())
+    except Exception:
+        pass
+    return 0.0
+
 def load_fuel_prices(folder):
     """Месячные цены: лист «Цены топлива». Столбцы: Поставщик | Месяц | Цена за литр.
     С 09.12 разрешён необязательный 4-й столбец «Вид топлива» (ДТ / АИ-92 / АИ-95):
@@ -615,7 +634,7 @@ def norm_fuel(ft):
     if low in ('дт','дизель','дизельное','солярка','солярa'): return 'ДТ'
     return s
 
-def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
+def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None, payroll_pct=0.0):
     """Расход+реализация по машине: заправка по видам топлива в руб (ДТ, АИ-92, АИ-95 — для
     лёгкой техники), затраты (свободные статьи как внесены, плюс «Зарплата водителя» из ячейки
     в шапке листа — одной суммой по машине), реализация. На сторону идёт реализация строк, где
@@ -646,36 +665,52 @@ def build_rashod(rows, storona_objs, outpath, salaries=None, personal=None):
             o = str(r.get('obj') or '').strip()
             a['storona_by'][o] = a['storona_by'].get(o, 0.0) + real
         else: a['rem'] += real
-    # зарплата водителя как статья затрат по машине (входит в «Итого затрат» и в детализацию)
+    # зарплата водителя — ОТДЕЛЬНОЙ колонкой (16.12: бухгалтерии нужны затраты раздельно);
+    # статья «Зарплата водителя» остаётся в детализации, из «Обслуживание и ремонт» исключается
     if salaries:
         for (sheet, mark), zp in salaries.items():
             if not zp: continue
             k = (sheet, mark)
             if k not in agg: agg[k] = _new(); order.append(k)
+            agg[k]['zp'] = agg[k].get('zp', 0.0) + zp
             agg[k]['items']['Зарплата водителя'] = agg[k]['items'].get('Зарплата водителя', 0.0) + zp
     order = sorted(order, key=lambda x: str(x[0]))
     # виды топлива, реально встретившиеся (ДТ показываем всегда, чтобы колонка не пропадала)
     ftypes = sorted({ft for a in agg.values() for ft in a['fuel_by_type']} | {'ДТ'}, key=fuel_sort_key)
     fuel_cols = ['Заправка %s, руб' % ft for ft in ftypes]
-    header = ['Машина','Марка'] + fuel_cols + ['Заправка всего, руб','Итого затрат, руб',
+    header = ['Машина','Марка'] + fuel_cols + ['Заправка всего, руб',
+              'Заработная плата, руб','Начисления на ЗП, руб','Обслуживание и ремонт, руб',
+              'Итого затрат, руб',
               'Реализация на объекты РЭМ, руб','Реализация на сторону, руб','Итого реализация, руб','Прибыль, руб']
     ws.append(header)
     for c in ws[2]: c.font, c.fill, c.border = BOLD, HEAD, THIN
     ncol = len(header)
-    tot = dict(fuel=0.0, zat=0.0, rem=0.0, storona=0.0, by={ft: 0.0 for ft in ftypes})
+    def zat_of(a):
+        zp = a.get('zp', 0.0)
+        repair = sum(a['items'].values()) - a['items'].get('Зарплата водителя', 0.0)
+        nac = round(zp * payroll_pct / 100.0, 2)
+        return zp, nac, repair, round(a['fuel'] + zp + nac + repair, 2)
+    tot = dict(fuel=0.0, zp=0.0, nac=0.0, repair=0.0, zat=0.0, rem=0.0, storona=0.0, by={ft: 0.0 for ft in ftypes})
     for k in order:
-        a = agg[k]; zat = sum(a['items'].values())
+        a = agg[k]; zp, nac, repair, itog = zat_of(a)
         byt = [round(a['fuel_by_type'].get(ft, 0.0), 2) for ft in ftypes]
-        ws.append([k[0], k[1]] + byt + [round(a['fuel'], 2), round(zat, 2), round(a['rem'], 2), round(a['storona'], 2), round(a['rem']+a['storona'], 2)])
+        ws.append([k[0], k[1]] + byt + [round(a['fuel'], 2), zp, nac, repair, itog,
+                  round(a['rem'], 2), round(a['storona'], 2), round(a['rem']+a['storona'], 2)])
         rowno = ws.max_row
-        ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(ncol-5)}{rowno}-{get_column_letter(ncol-4)}{rowno}')
+        icol = ncol-4   # «Итого затрат, руб»
+        ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(icol)}{rowno}')
         for c in ws[ws.max_row]: c.border = THIN
         for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
-        tot['fuel'] += a['fuel']; tot['zat'] += zat; tot['rem'] += a['rem']; tot['storona'] += a['storona']
+        tot['fuel'] += a['fuel']; tot['zp'] += zp; tot['nac'] += nac; tot['repair'] += repair
+        tot['zat'] += itog; tot['rem'] += a['rem']; tot['storona'] += a['storona']
         for ft in ftypes: tot['by'][ft] += a['fuel_by_type'].get(ft, 0.0)
-    ws.append(['ИТОГО',''] + [round(tot['by'][ft], 2) for ft in ftypes] + [round(tot['fuel'], 2), round(tot['zat'], 2), round(tot['rem'], 2), round(tot['storona'], 2), round(tot['rem']+tot['storona'], 2)])
+    ws.append(['ИТОГО',''] + [round(tot['by'][ft], 2) for ft in ftypes] +
+              [round(tot['fuel'], 2), round(tot['zp'], 2), round(tot['nac'], 2), round(tot['repair'], 2),
+               round(tot['zat'], 2), round(tot['rem'], 2), round(tot['storona'], 2),
+               round(tot['rem']+tot['storona'], 2)])
     rowno = ws.max_row
-    ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(ncol-5)}{rowno}-{get_column_letter(ncol-4)}{rowno}')
+    icol = ncol-4
+    ws.cell(rowno, ncol, f'={get_column_letter(ncol-1)}{rowno}-{get_column_letter(icol)}{rowno}')
     for c in ws[ws.max_row]: c.font, c.border = BOLD, THIN
     for i in range(3, ncol+1): ws.cell(ws.max_row, i).number_format = '#,##0.00'
     ws.column_dimensions['A'].width = 16; ws.column_dimensions['B'].width = 26
@@ -803,7 +838,8 @@ def run(folder, log=print):
     out = os.path.join(folder, 'Рапорт (собран).xlsx')
     stats = build_report(rows, norms, out, personal=personal)
     out2 = os.path.join(folder, 'Расход-реализация (собран).xlsx')
-    rstats = build_rashod(rows, storona, out2, salaries, personal=personal)
+    rstats = build_rashod(rows, storona, out2, salaries, personal=personal,
+                          payroll_pct=load_payroll_percent(folder))
     log(f'строк: {len(rows)}, пропущено: {len(skipped)}, рапорт: {stats}, расход: {rstats}, личные заправки: {len(personal)}')
     return dict(rows=rows, stats=stats, rstats=rstats, out=out, out2=out2, skipped=skipped)
 
@@ -948,9 +984,13 @@ def selftest(outfile):
         rrh = [c.value for c in rr[2]]; rrow = dict(zip(rrh, [c.value for c in rr[3]]))
         assert rrow['Реализация на объекты РЭМ, руб']==62700, rrow['Реализация на объекты РЭМ, руб']
         assert rrow['Реализация на сторону, руб']==0, rrow['Реализация на сторону, руб']
-        assert rrow['Итого затрат, руб']==round(7907.36+24426.25+50000, 2), rrow['Итого затрат, руб']
+        # v36: Итого затрат = заправка + ЗП + начисления (6% от ЗП в тестовых настройках) + ремонт
+        assert rrow['Итого затрат, руб']==round(7907.36+24426.25+50000*1.06, 2), rrow['Итого затрат, руб']
         assert rrow['Заправка ДТ, руб']==3000, rrow['Заправка ДТ, руб']
-        assert rrow['Прибыль, руб'] == '=J3-F3-G3', rrow['Прибыль, руб']
+        assert rrow['Заработная плата, руб']==50000, 'ЗП: %r' % (rrow,)
+        assert rrow['Начисления на ЗП, руб']==0, rrow['Начисления на ЗП, руб']   # в тестовых настройках процент не задан
+        assert rrow['Обслуживание и ремонт, руб']==round(7907.36+24426.25, 2), rrow['Обслуживание и ремонт, руб']
+        assert rrow['Прибыль, руб'] == '=M3-J3', rrow['Прибыль, руб']
         checks = [dict(post='Кушва база', date=datetime.date(2026, 12, 1), fuel=10, fuel_rub=0),
                   dict(post='Лукойл', date=datetime.date(2026, 12, 1), fuel=2, fuel_rub=123)]
         apply_fuel_prices(checks, {('кушва база', 2026, 12): 60})
@@ -1019,7 +1059,8 @@ def selftest(outfile):
             r1['Кушва'], r1['Стоимость работы'],
             rrow['Реализация на объекты РЭМ, руб'], rrow['Итого затрат, руб'])
     except Exception as e:
-        msg = 'FAIL %r' % (e,)
+        import traceback
+        msg = 'FAIL %r\n%s' % (e, traceback.format_exc())
     with open(outfile,'w',encoding='utf-8') as f: f.write(msg)
     print(msg)
 
