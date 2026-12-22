@@ -642,9 +642,6 @@ def main():
         else: print(text)
     try:
         res = run(folder, log=lambda *a: None)
-        try:
-            if sys.platform.startswith('win'): os.startfile(res['path'])
-        except Exception: pass
         st = res['st']
         show('Сверка топлива',
              'Готово за %02d.%d.\n\n'
@@ -655,6 +652,9 @@ def main():
              % (res['out']['month'][1], res['out']['month'][0], res['tot_v'], res['tot_r'], res['tot_v'] - res['tot_r'],
                 st.get('совпадает', 0) + st.get('совпадает за месяц, расходится по дням', 0), st.get('расхождение', 0),
                 st.get('нет в рапорте', 0), st.get('нет в ведомости', 0), OUT_NAME))
+        try:
+            if sys.platform.startswith('win'): os.startfile(res['path'])   # окно с итогом закрыли - открываем файл
+        except Exception: pass
     except PermissionError as pe:
         fn = os.path.basename(getattr(pe, 'filename', '') or '') or OUT_NAME
         show('Сверка топлива', 'Файл "%s" сейчас открыт в Excel, поэтому программа не может его перезаписать.\n\n'
