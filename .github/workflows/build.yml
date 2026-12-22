@@ -2,6 +2,7 @@ name: Сборка exe для Windows
 on:
   push:
     branches: [main]
+    paths: ['app.py', 'build.spec']   # 22.12: изменения «Сверки топлива» (sverka.py) журнал не пересобирают
   workflow_dispatch:
 env:
   PYTHONUTF8: "1"
